@@ -1,0 +1,7 @@
+build/
+*.pdb
+*.user
+*.suo
+*.log
+*.sav
+.env

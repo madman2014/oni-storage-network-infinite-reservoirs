@@ -1,0 +1,3 @@
+title: "StorageNetwork 无限气液库兼容扩展（测试版）"
+description: "Independent high-capacity reservoir prototype and native reservoir network access. Requires StorageNetwork for network features. No migration."
+staticID: "XDRI.ReservoirIntegration"
