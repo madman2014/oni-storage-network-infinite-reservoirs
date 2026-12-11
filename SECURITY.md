@@ -4,7 +4,7 @@
 
 | Version | Support |
 | --- | --- |
-| 0.2.4 | Current experimental release |
+| 0.2.7 | Current experimental release |
 | Earlier versions | Not supported |
 
 This unofficial free add-on depends on Oxygen Not Included and StorageNetwork. The original game and other mods remain subject to their respective licenses and support policies.

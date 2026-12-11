@@ -51,7 +51,7 @@ namespace ReservoirIntegration
             if(total<=0 || moved<=0 || mass<=0) return 0;
             if(moved>=mass) return total;
             double fraction=(double)total*(moved/mass);
-            return (long)Math.Min(total,Math.Floor(fraction));
+            return fraction>=(double)total?total:(long)Math.Floor(fraction);
         }
     }
 }

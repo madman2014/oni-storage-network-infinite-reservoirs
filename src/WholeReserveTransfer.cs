@@ -38,10 +38,9 @@ namespace ReservoirIntegration
 
         private static bool AddGerms(ref long total,ref byte idx,long count,byte incoming)
         {
-            if(count<0 || count>long.MaxValue-total) return false;
-            if(count==0) return true;
-            if(incoming==255 || (total>0 && incoming!=idx)) return false;
-            idx=incoming;total+=count;return true;
+            long merged;byte mergedIdx;
+            if(!DiseaseMerge.TryMerge(total,idx,count,incoming,out merged,out mergedIdx))return false;
+            total=merged;idx=mergedIdx;return true;
         }
 
         private bool TryBuildWholePlan(VirtualReserveState dest,SimHashes selected,out WholePlan plan,out string reason)
@@ -67,7 +66,7 @@ namespace ReservoirIntegration
             {reason="目标虚拟容量不足或合并将损失质量精度";return false;}
             q.Temp=ReserveMath.Blend(q.Mass,q.Temp,reserveKg,reserveTemperature);q.Mass=sum;
             if(!AddGerms(ref q.Germs,ref q.Disease,reserveDiseaseCount,reserveDiseaseIdx))
-            {reason="病菌类型不同或数量超出安全范围";return false;}
+            {reason="病菌状态异常或数量超出安全范围";return false;}
             foreach(GameObject item in storage.items)
             {
                 if(item==null) continue;
@@ -84,21 +83,10 @@ namespace ReservoirIntegration
                 {reason="源库总量不能无损合并";return false;}
                 q.SourceTotal=sum;
                 if(!AddGerms(ref q.Germs,ref q.Disease,pe.DiseaseCount,pe.DiseaseIdx))
-                {reason="病菌类型不同或数量超出安全范围";return false;}
+                {reason="病菌状态异常或数量超出安全范围";return false;}
                 q.Chunks.Add(new Chunk{Pe=pe,Mass=pe.Mass,Germs=pe.DiseaseCount,Disease=pe.DiseaseIdx,Keep=pe.KeepZeroMassObject});
             }
-            // Do not leave a reserve that the existing refill logic cannot merge
-            // with the recipient's physical germ type.
-            if(q.Germs>0)
-            {
-                foreach(GameObject item in dest.storage.items)
-                {
-                    if(item==null) continue;
-                    PrimaryElement pe=item.GetComponent<PrimaryElement>();
-                    if(pe==null || (pe.Mass>0 && pe.DiseaseCount>0 && pe.DiseaseIdx!=q.Disease))
-                    {reason="目标缓冲区病菌类型不兼容";return false;}
-                }
-            }
+
             plan=q;reason=null;return true;
         }
 
@@ -109,7 +97,15 @@ namespace ReservoirIntegration
         {
             moved=0;WholePlan plan;
             if(!TryBuildWholePlan(dest,selected,out plan,out reason)) return false;
-            busy=true;dest.busy=true;
+            return CommitWholePlan(storage,this,dest,plan,out moved,out reason);
+        }
+
+        private static bool CommitWholePlan(Storage source,VirtualReserveState from,VirtualReserveState dest,
+            WholePlan plan,out double moved,out string reason)
+        {
+            moved=0;reason=null;
+            if(from!=null)from.busy=true;
+            dest.busy=true;
             // Preserve native objects until every staged mass and germ change is verified.
             // This allows rollback before either serialized ledger is changed.
             try
@@ -143,7 +139,7 @@ namespace ReservoirIntegration
                         catch(Exception){restored=false;}
                     }
                     reason=restored?"物理缓冲操作失败，已回退":"物理缓冲回退异常，请停止并读回测试存档";
-                    if(!restored){ready=false;dest.ready=false;}
+                    if(!restored){if(from!=null)from.ready=false;dest.ready=false;}
                     Debug.LogError("[ReservoirIntegration] whole transfer aborted: "+ex);
                     return false;
                 }
@@ -151,7 +147,11 @@ namespace ReservoirIntegration
                 // Commit both ledgers synchronously, without allocating virtual mass as physical objects.
                 dest.reserveKg=plan.Mass;dest.reserveElement=plan.Element;dest.reserveTemperature=plan.Temp;
                 dest.reserveDiseaseCount=plan.Germs;dest.reserveDiseaseIdx=plan.Disease;
-                reserveKg=0;reserveElement=default(SimHashes);reserveTemperature=0;reserveDiseaseCount=0;reserveDiseaseIdx=255;
+                if(from!=null)
+                {
+                    from.reserveKg=0;from.reserveElement=default(SimHashes);from.reserveTemperature=0;
+                    from.reserveDiseaseCount=0;from.reserveDiseaseIdx=255;
+                }
                 moved=plan.SourceTotal;reason=null;
                 // Native zero-mass objects can now be cleaned up. No nonzero mass is discarded.
                 foreach(Chunk c in plan.Chunks)
@@ -160,21 +160,21 @@ namespace ReservoirIntegration
                     {
                         if(c.Pe==null)continue;
                         c.Pe.KeepZeroMassObject=c.Keep;
-                        if(c.Pe.Mass==0 && c.Pe.DiseaseCount==0) storage.ConsumeIgnoringDisease(c.Pe.gameObject);
+                        if(c.Pe.Mass==0 && c.Pe.DiseaseCount==0) source.ConsumeIgnoringDisease(c.Pe.gameObject);
                     }
                     catch(Exception e){Debug.LogWarning("[ReservoirIntegration] zero chunk cleanup: "+e.Message);}
                 }
                 try
                 {
                     dest.Rebalance();
-                    VirtualNetworkHooks.Invalidate(storage);VirtualNetworkHooks.Invalidate(dest.storage);
-                    RefreshGuard();dest.RefreshGuard();
+                    VirtualNetworkHooks.Invalidate(source);VirtualNetworkHooks.Invalidate(dest.storage);
+                    if(from!=null)from.RefreshGuard();dest.RefreshGuard();
                 }
                 catch(Exception e){Debug.LogWarning("[ReservoirIntegration] whole transfer committed; UI/refill refresh: "+e.Message);}
                 Debug.Log("[ReservoirIntegration] whole reserve transfer committed kg="+moved.ToString("R"));
                 return true;
             }
-            finally{busy=false;dest.busy=false;}
+            finally{if(from!=null)from.busy=false;dest.busy=false;}
         }
     }
 }

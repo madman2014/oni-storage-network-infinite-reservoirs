@@ -66,7 +66,7 @@ namespace ReservoirIntegration
         {
             List<Storage> result=new List<Storage>();
             VirtualReserveState from=VirtualReserveState.Get(source);
-            if(from==null || !(bool)online.Invoke(null,new object[]{source}) || !(bool)connected.Invoke(null,new object[]{source}))return result;
+            if((from==null && VirtualReserveState.NativeFluidServerKind(source)==0) || !(bool)online.Invoke(null,new object[]{source}) || !(bool)connected.Invoke(null,new object[]{source}))return result;
             int world=(int)worldId.Invoke(null,new object[]{source.gameObject});
             List<Storage> list=networkTargets.Invoke(null,new object[]{source}) as List<Storage>;
             if(list==null)return result;
@@ -75,7 +75,7 @@ namespace ReservoirIntegration
                 string why;
                 VirtualReserveState to=VirtualReserveState.Get(s);
                 if(to!=null && s!=source && (bool)online.Invoke(null,new object[]{s}) &&
-                    (bool)reachable.Invoke(null,new object[]{s,world}) && from.CanMoveWhole(to,element,out why))
+                    (bool)reachable.Invoke(null,new object[]{s,world}) && VirtualReserveState.CanMoveAllFrom(source,to,element,out why))
                     result.Add(s);
             }
             return result;
@@ -104,7 +104,7 @@ namespace ReservoirIntegration
         }
         private static bool ChooseMode(object __instance,Storage __0,string __1)
         {
-            if(nativeDialog || VirtualReserveState.Get(__0)==null)return true;
+            if(nativeDialog || (VirtualReserveState.Get(__0)==null && VirtualReserveState.NativeFluidServerKind(__0)==0))return true;
             try
             {
                 List<GameObject> items=findItems.Invoke(null,new object[]{__0,__1}) as List<GameObject>;
@@ -116,7 +116,7 @@ namespace ReservoirIntegration
                 List<Storage> list=Targets(source,element);
                 if(list.Count==0)return true;
                 Modal(panel,"选择转移方式",
-                    "普通转移仅操作物理缓冲区。全库存转移会将同种物质的虚拟库存及缓冲区全部迁入另一个自制无限储库。",
+                    "普通转移沿用物理容量限制。全库存转移将源库所选气液的全部库存直接记入同类无限库虚拟库存，不受目标缓冲区剩余容量限制。",
                     new string[]{"普通转移","全库存转移","取消"},
                     new System.Action[]{delegate{Normal(panel,source,key);},
                         delegate{SelectDestination(panel,source,element);},
@@ -147,9 +147,12 @@ namespace ReservoirIntegration
             {
                 VirtualReserveState from=VirtualReserveState.Get(source),to=VirtualReserveState.Get(target);
                 string reason="网络目标已不可用";
-                if(from==null||to==null||!Available(source,target)||!from.CanMoveWhole(to,element,out reason))
+                double amount;
+                if(to==null||!Available(source,target)||!VirtualReserveState.PreviewMoveAllFrom(source,to,element,out amount,out reason))
                 {showMessage.Invoke(panel,new object[]{"全库存转移失败",reason});return;}
-                string details="源库："+TankName(source)+"\n目标："+TankName(target)+"\n确认后转移执行时的全部库存（含虚拟库存及缓冲区）。";
+                Element e=ElementLoader.FindElementByHash(element);
+                string material=e==null?element.ToString():e.name.ToString();
+                string details="源库："+TankName(source)+"\n目标："+TankName(target)+"\n"+material+"："+Mass(amount)+"（确认时重新核算全部所选库存；其他物质保留）";
                 Modal(panel,"确认全库存转移",details,
                     new string[]{"确认全部转移","重新选择","取消"},
                     new System.Action[]{delegate{Execute(panel,source,target,element);},
@@ -164,7 +167,7 @@ namespace ReservoirIntegration
             {
                 VirtualReserveState from=VirtualReserveState.Get(source),to=VirtualReserveState.Get(target);
                 string reason="网络目标已不可用";double mass;
-                if(from==null||to==null||!Available(source,target)||!from.MoveWhole(to,element,out mass,out reason))
+                if(to==null||!Available(source,target)||!VirtualReserveState.MoveAllFrom(source,to,element,out mass,out reason))
                 {showMessage.Invoke(panel,new object[]{"全库存转移失败",reason});return;}
                 closeModal.Invoke(panel,null);
                 refresh.Invoke(panel,new object[]{Enum.ToObject(refresh.GetParameters()[0].ParameterType,2)});

@@ -16,7 +16,7 @@ namespace ReservoirIntegration
         {
             owner = harmony;
             base.OnLoad(harmony);
-            Debug.Log("[ReservoirIntegration] v0.2.4 whole reserve transfer loaded");
+            Debug.Log("[ReservoirIntegration] v0.2.7 safe bounded refill loaded");
         }
         internal static Harmony Owner { get { return owner; } }
     }
@@ -178,6 +178,7 @@ namespace ReservoirIntegration
             ServerPriorityHooks.Install(sn,h);
             SingleElementTransferGuard.Install(sn,h);
             WholeTransferUI.Install(sn,h);
+            NativeCopySettingsFix.Install(sn,h);
         }
         private static void LiquidPrefab(Tag __0, ref bool __result) { if (Design.Kind(__0)==2) __result=true; }
         private static void GasPrefab(Tag __0, ref bool __result) { if (Design.Kind(__0)==1) __result=true; }

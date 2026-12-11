@@ -81,7 +81,7 @@ namespace ReservoirIntegration
             if(!locked.HasValue) return "空库";
             Element e=ElementLoader.FindElementByHash(locked.Value);
             string name=e==null?locked.Value.ToString():e.name.ToString();
-            return mixed?"锁定："+name+"；混入异种物质，请先转出":"锁定："+name;
+            return (mixed?"锁定："+name+"；混入异种物质，请先转出":"锁定："+name)+(failures>0?"；缓存交换已暂停，请检查日志":"");
         }
         internal bool Accepts(SimHashes incoming)
         {
@@ -129,7 +129,7 @@ namespace ReservoirIntegration
                 catch(Exception ex)
                 {
                     // Preserve current physical/serialized state; fail visibly, not repeatedly spam the log.
-                    if(failures++==0) Debug.LogError("[ReservoirIntegration] virtual buffer exchange exception: "+ex);
+                    if(failures++==0) Debug.LogWarning("[ReservoirIntegration] buffer exchange paused; inspect inventory or reload a verified save: "+ex);
                     ready=false;
                 }
                 finally { busy=false; }
@@ -144,15 +144,38 @@ namespace ReservoirIntegration
             if(!ReadPhysical(out physical,out first,out mixed) || mixed) return;
             if(physical>target+0.001 && first!=null)
             {
-                // Change one existing native chunk at a time. No synthetic mass is exposed to network transactions.
-                float desired=(float)Math.Max(0.001,(double)first.Mass-(physical-target));
-                Compress(first,desired);
+                // Pick the largest eligible chunk: a tiny first chunk must not block overfull recovery.
+                // Keep the existing bounded, conservative single-chunk exchange per simulation tick.
+                PrimaryElement largest=null;
+                foreach(GameObject item in storage.items)
+                {
+                    if(item==null)continue;
+                    PrimaryElement pe=item.GetComponent<PrimaryElement>();
+                    if(pe==null || pe.MassPerUnit!=1f || pe.Mass<=0.001f)continue;
+                    if(float.IsNaN(pe.Temperature)||float.IsInfinity(pe.Temperature)||pe.Temperature<=0)continue;
+
+                    if(largest!=null && pe.Mass<=largest.Mass)continue;
+                    float desiredCandidate=(float)Math.Max(0.001,(double)pe.Mass-(physical-target));
+                    float candidate;double nextReserve,delta;
+                    if(!ReserveMath.Plan(reserveKg,pe.Mass,desiredCandidate,true,out candidate,out nextReserve,out delta)||candidate<=0f)continue;
+                    long merged;byte mergedIdx;
+                    if(!DiseaseMerge.TryMerge(reserveDiseaseCount,reserveDiseaseIdx,
+                        ReserveMath.GermPortion(pe.DiseaseCount,delta,pe.Mass),pe.DiseaseIdx,out merged,out mergedIdx))continue;
+                    largest=pe;
+                }
+                if(largest!=null)
+                {
+                    float desired=(float)Math.Max(0.001,(double)largest.Mass-(physical-target));
+                    Compress(largest,desired);
+                }
             }
             else if(reserveKg>0 && physical<target)
             {
-                // Recreate a native chunk when an output consumed the last physical item.
-                float requested=(float)Math.Min(target,(double)target-physical+(first==null?0:first.Mass));
-                Refill(first,requested);
+                // Reuse any existing matching chunk, including zero-mass objects:
+                // AddLiquid/AddGasChunk merge by element, not by germ type.
+                PrimaryElement candidate=storage.FindPrimaryElement(reserveElement);
+                float requested=(float)Math.Min(target,(double)target-physical+(candidate==null?0:candidate.Mass));
+                Refill(candidate,requested);
             }
         }
 
@@ -165,61 +188,132 @@ namespace ReservoirIntegration
             int germs=pe.DiseaseCount;
             byte idx=pe.DiseaseIdx;
             long transfer=ReserveMath.GermPortion(germs,delta,old);
-            if(transfer>0 && reserveDiseaseCount>0 && reserveDiseaseIdx!=idx) return;
-            if(transfer>long.MaxValue-reserveDiseaseCount) return;
+            long merged;byte mergedIdx;
+            if(!DiseaseMerge.TryMerge(reserveDiseaseCount,reserveDiseaseIdx,transfer,idx,out merged,out mergedIdx))return;
             float blended=ReserveMath.Blend(reserveKg,reserveTemperature,delta,temp);
-            pe.Mass=next;
-            if(pe.Mass!=next) { pe.Mass=old; throw new InvalidOperationException("Unexpected native mass conversion"); }
-            if(transfer>0)
+            try
             {
-                pe.ModifyDiseaseCount(-(int)transfer,"Network reserve compression");
-                reserveDiseaseIdx=idx;
+                pe.Mass=next;
+                if(pe.Mass!=next)throw new InvalidOperationException("Unexpected native mass conversion");
+                if(transfer>0)pe.ModifyDiseaseCount(-(int)transfer,"Network reserve compression");
+                if(pe.DiseaseCount!=germs-(int)transfer)
+                    throw new InvalidOperationException("Unexpected native germ reduction");
+            }
+            catch
+            {
+                pe.Mass=old;
+                SetPhysicalGerms(pe,germs,idx);
+                if(pe.Mass!=old)throw new InvalidOperationException("Compression rollback failed");
+                throw;
             }
             reserveElement=pe.ElementID;
             reserveTemperature=blended;
-            reserveDiseaseCount+=transfer;
+            reserveDiseaseCount=merged;
+            reserveDiseaseIdx=mergedIdx;
             reserveKg=v;
             Notify(pe);
+        }
+
+        private static void SetPhysicalGerms(PrimaryElement pe,int count,byte idx)
+        {
+            int old=pe.DiseaseCount;
+            if(old==count && (count==0 || pe.DiseaseIdx==idx))return;
+            if(old>0 && count>0 && pe.DiseaseIdx==idx)
+            {
+                int diff=count-old;
+                if(diff>0)pe.AddDisease(idx,diff,"Network reserve merge");
+                else if(diff<0)pe.ModifyDiseaseCount(diff,"Network reserve merge");
+            }
+            else
+            {
+                if(old>0)pe.ModifyDiseaseCount(-old,"Network reserve merge");
+                if(count>0)pe.AddDisease(idx,count,"Network reserve merge");
+            }
+            if(pe.DiseaseCount!=count || (count>0 && pe.DiseaseIdx!=idx))
+                throw new InvalidOperationException("Unexpected native germ state");
         }
 
         private void Refill(PrimaryElement pe,float desired)
         {
             float old=pe==null?0f:pe.Mass, next; double v,delta;
-            if(pe!=null && pe.MassPerUnit!=1f) return;
-            if(!ReserveMath.Plan(reserveKg,old,desired,false,out next,out v,out delta)) return;
-            long transfer=ReserveMath.GermPortion(reserveDiseaseCount,delta,reserveKg);
+            if(pe!=null && (pe.MassPerUnit!=1f || pe.ElementID!=reserveElement)) return;
+            if(pe==null && storage.FindPrimaryElement(reserveElement)!=null)return;
+            long transfer;
             int existing=pe==null?0:pe.DiseaseCount;
-            if(transfer>int.MaxValue-existing) return;
-            if(transfer>0 && existing>0 && pe.DiseaseIdx!=reserveDiseaseIdx) return;
+            byte originalIdx=pe==null?(byte)255:pe.DiseaseIdx;
+            float originalTemp=pe==null?reserveTemperature:pe.Temperature;
+            bool created=pe==null;
+            long merged=0;byte mergedIdx=255;
+            // Bounded backoff when a native int-sized disease container would
+            // overflow. Never use AddLiquid as a second-chunk creation API.
+            bool planned=false;
+            next=old;v=reserveKg;delta=0;transfer=0;
+            for(int attempt=0;attempt<64;attempt++)
+            {
+                if(!ReserveMath.Plan(reserveKg,old,desired,false,out next,out v,out delta))break;
+                transfer=ReserveMath.GermPortion(reserveDiseaseCount,delta,reserveKg);
+                if(DiseaseMerge.TryMerge(existing,originalIdx,transfer,reserveDiseaseIdx,
+                    out merged,out mergedIdx) && merged<=int.MaxValue){planned=true;break;}
+                float smaller=(float)(old+delta*0.5);
+                if(smaller<=old || smaller>=next)break;
+                desired=smaller;
+            }
+            if(!planned)return;
             float blend=pe==null?reserveTemperature:ReserveMath.Blend(old,pe.Temperature,delta,reserveTemperature);
             if(pe==null)
             {
-                // Native creation stores the chunk and emits the same event as normal ingress.
+                // Creation is allowed only with no matching object, and the
+                // actual addition must agree with the preflight. Do not debit
+                // a returned object's total mass on mismatch.
+                var previous=new HashSet<GameObject>(storage.items);
                 pe=Design.Kind(storage)==2 ?
                     storage.AddLiquid(reserveElement,next,reserveTemperature,255,0,false,false) :
                     storage.AddGasChunk(reserveElement,next,reserveTemperature,255,0,false,false);
-                if(pe==null) return;
-                if(pe.Mass!=next)
+                if(pe==null)throw new InvalidOperationException("Native creation returned no object");
+                if(previous.Contains(pe.gameObject) || !storage.items.Contains(pe.gameObject))
+                    throw new InvalidOperationException("Native creation returned an unexpected object; ledger unchanged");
+                if(pe.Mass!=next || pe.ElementID!=reserveElement || pe.MassPerUnit!=1f)
                 {
-                    double actual=pe.Mass;
-                    if(actual>0 && actual<=reserveKg && reserveKg-(reserveKg-actual)==actual)
-                    {
-                        // Account for the actual native addition and disable exchange for inspection.
-                        reserveKg-=actual;
-                        Notify(pe);
-                        throw new InvalidOperationException("Unexpected native creation mass; actual mass debited");
-                    }
-                    throw new InvalidOperationException("Unexpected native creation mass");
+                    pe.KeepZeroMassObject=true;
+                    pe.Mass=0;
+                    SetPhysicalGerms(pe,0,255);
+                    if(pe.Mass!=0)throw new InvalidOperationException("Creation rollback failed");
+                    pe.KeepZeroMassObject=false;
+                    storage.ConsumeIgnoringDisease(pe.gameObject);
+                    throw new InvalidOperationException("Native creation mass/state mismatch; rolled back");
                 }
             }
-            else
+            try
             {
-                pe.Mass=next;
-                if(pe.Mass!=next) { pe.Mass=old; throw new InvalidOperationException("Unexpected native refill mass"); }
-                pe.Temperature=blend;
+                if(!created)
+                {
+                    pe.Mass=next;
+                    if(pe.Mass!=next)throw new InvalidOperationException("Unexpected native refill mass");
+                    pe.Temperature=blend;
+                }
+                if(transfer>0)SetPhysicalGerms(pe,(int)merged,mergedIdx);
             }
-            if(transfer>0) pe.AddDisease(reserveDiseaseIdx,(int)transfer,"Network reserve refill");
+            catch
+            {
+                if(created)
+                {
+                    pe.KeepZeroMassObject=true;
+                    pe.Mass=0;
+                    SetPhysicalGerms(pe,0,255);
+                    if(pe.Mass!=0)throw new InvalidOperationException("New refill rollback failed");
+                    pe.KeepZeroMassObject=false;
+                    storage.ConsumeIgnoringDisease(pe.gameObject);
+                }
+                else
+                {
+                    pe.Mass=old;pe.Temperature=originalTemp;
+                    SetPhysicalGerms(pe,existing,originalIdx);
+                    if(pe.Mass!=old)throw new InvalidOperationException("Refill rollback failed");
+                }
+                throw;
+            }
             reserveDiseaseCount-=transfer;
+            if(reserveDiseaseCount==0)reserveDiseaseIdx=255;
             reserveKg=v;
             if(reserveKg==0)
             {
@@ -243,7 +337,7 @@ namespace ReservoirIntegration
         {
             VirtualReserveState s=data as VirtualReserveState;
             if(s==null) return text;
-            return text.Replace("{RI_TOTAL}",MassText(s.TotalKg))
+            return text.Replace("{RI_TOTAL}",MassText(s.TotalKg)).Replace("{RI_STATE}",s.failures>0?"；缓存交换已暂停，请检查日志":"")
                 .Replace("{RI_VIRTUAL}",MassText(s.reserveKg))
                 .Replace("{RI_BUFFER}",MassText(s.PhysicalKg));
         }
@@ -258,7 +352,7 @@ namespace ReservoirIntegration
             if(quantityHandle==Guid.Empty)
             {
                 if(quantityStatus==null) quantityStatus=new StatusItem("XDRI_ReserveQuantity",
-                    "库存总量：{RI_TOTAL} kg","虚拟库存：{RI_VIRTUAL} kg；物理缓冲：{RI_BUFFER} kg。",
+                    "库存总量：{RI_TOTAL} kg","虚拟库存：{RI_VIRTUAL} kg；物理缓冲：{RI_BUFFER} kg{RI_STATE}。",
                     "",StatusItem.IconType.Info,NotificationType.Neutral,false,default(HashedString),0,false,ResolveQuantity);
                 quantityHandle=sel.AddStatusItem(quantityStatus,this);
             }
